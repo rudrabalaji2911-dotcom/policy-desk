@@ -12,7 +12,8 @@ SCENARIOS = {
         input_tokens=900, output_tokens=150, cache_hit_share=0.30
     ),
 }
-FIXED_MONTH_USD = 600.0  # assumption: hosting, database, monitoring, backups, support tools
+# Estimate: 2 small app servers ($120), managed DB + backups ($150), monitoring + ops ($80).
+FIXED_MONTH_USD = 350.0
 MARGIN = 0.70
 
 
