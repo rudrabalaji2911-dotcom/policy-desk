@@ -1,8 +1,4 @@
-"""SQLite connections and migrations.
-
-One short transaction per piece of work. Never hold a transaction open while
-waiting for a model: other requests would queue behind it.
-"""
+"""SQLite database connection, transaction management, and idempotent migrations."""
 
 import sqlite3
 from collections.abc import Iterator
@@ -13,23 +9,33 @@ MIGRATIONS = Path(__file__).parent / "migrations"
 
 
 class Database:
+    """Thin wrapper over SQLite providing one-transaction-per-unit-of-work sessions."""
+
     def __init__(self, path: str):
         self.path = path
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        conn = sqlite3.connect(
+            self.path,
+            timeout=30.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        if self.path != ":memory:":
+            conn.execute("PRAGMA journal_mode = WAL")
         return conn
 
     @contextmanager
     def session(self, write: bool = False) -> Iterator[sqlite3.Connection]:
-        """Commit if the block succeeds, roll back if it raises."""
+        """Open a transaction: commit on success, roll back on any exception."""
         conn = self._connect()
         try:
-            # IMMEDIATE takes the write lock now, so two writers cannot deadlock.
+            # IMMEDIATE acquires the write lock upfront so concurrent writers do not deadlock.
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
             conn.execute("COMMIT")
@@ -41,21 +47,24 @@ class Database:
             conn.close()
 
     def migrate(self) -> list[str]:
-        """Apply new .sql files in name order. Safe to run many times."""
-        conn = self._connect()
-        applied: list[str] = []
-        try:
-            conn.execute("PRAGMA journal_mode = WAL")  # readers do not block the writer
+        """Apply any unapplied SQL migrations in order; safe to call repeatedly."""
+        with self.session(write=True) as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS schema_version (name TEXT PRIMARY KEY)")
             done = {row["name"] for row in conn.execute("SELECT name FROM schema_version")}
-            for script in sorted(MIGRATIONS.glob("*.sql")):
-                if script.name in done:
-                    continue
+        applied: list[str] = []
+        for sql_file in sorted(MIGRATIONS.glob("*.sql")):
+            if sql_file.name in done:
+                continue
+            conn = self._connect()
+            try:
                 conn.executescript(
-                    f"BEGIN;\n{script.read_text(encoding='utf-8')}\n"
-                    f"INSERT INTO schema_version VALUES ('{script.name}');\nCOMMIT;"
+                    f"BEGIN IMMEDIATE;\n{sql_file.read_text(encoding='utf-8')}\nCOMMIT;"
                 )
-                applied.append(script.name)
-            return applied
-        finally:
-            conn.close()
+                with self.session(write=True) as conn_meta:
+                    conn_meta.execute(
+                        "INSERT INTO schema_version (name) VALUES (?)", (sql_file.name,)
+                    )
+                applied.append(sql_file.name)
+            finally:
+                conn.close()
+        return applied
