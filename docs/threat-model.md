@@ -26,6 +26,7 @@ Assets: documents, accounts, questions, tickets, API keys, budget, audit log.
 | LLM08 Hidden context exposure | No secrets in prompts; canary check | Rewritten leaks are not detected |
 | LLM09 Vector and embedding weaknesses | Tenant filter on every chunk query | Shared database: add Row Level Security |
 | LLM10 Improper output handling | Plain text in React, links and HTML rejected | New output channels need new checks |
+| Design review: Stale or conflicting policy documents | Document versioning, admin-only upload, audit log | Contradictory active docs can produce misleading cited answers; add periodic doc review |
 
 ## Agent risks (OWASP Agentic Top 10)
 Most relevant: goal hijack, tool misuse, privilege abuse, memory poisoning, human trust exploitation. The agent keeps no memory between requests, acts with the signed-in user's rights and shows the exact ticket text before approval.
