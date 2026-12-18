@@ -1,4 +1,4 @@
-"""Retry with backoff, and a circuit breaker that stops calling a broken service."""
+"""Retry temporary provider errors with jittered backoff and trip a circuit breaker."""
 
 import random
 import threading
@@ -14,20 +14,22 @@ def retry[T](
     base_delay: float = 0.5,
     sleep: Callable[[float], None] = time.sleep,
 ) -> T:
-    """Try again only for temporary failures, waiting longer each time."""
+    """Retry retryable ProviderErrors with exponential backoff and random jitter."""
+    if attempts < 1:
+        raise ValueError("attempts must be at least 1")
     for attempt in range(1, attempts + 1):
         try:
             return work()
         except ProviderError as error:
             if not error.retryable or attempt == attempts:
                 raise
-            # Random jitter stops many clients retrying at the same instant.
-            sleep(base_delay * 2 ** (attempt - 1) * random.uniform(0.5, 1.5))
-    raise ValueError("attempts must be at least 1")
+            delay = base_delay * (2 ** (attempt - 1)) * random.uniform(0.5, 1.5)
+            sleep(delay)
+    raise AssertionError("unreachable")
 
 
 class CircuitBreaker:
-    """closed: calls pass. open: fail at once. half-open: let one trial through."""
+    """Thread-safe circuit breaker: closed -> open -> half-open (single trial)."""
 
     def __init__(
         self,
@@ -45,6 +47,7 @@ class CircuitBreaker:
 
     @property
     def state(self) -> str:
+        """Return 'closed', 'open', or 'half-open' based on elapsed reset time."""
         if self.opened_at is None:
             return "closed"
         if self.clock() - self.opened_at >= self.reset_seconds:
@@ -52,11 +55,12 @@ class CircuitBreaker:
         return "open"
 
     def call[T](self, work: Callable[[], T]) -> T:
+        """Run work when closed or as the single half-open trial; fail fast when open."""
         with self._lock:
-            state = self.state
-            if state == "open" or (state == "half-open" and self.trial_running):
+            current = self.state
+            if current == "open" or (current == "half-open" and self.trial_running):
                 raise ProviderError("The AI service is resting after errors.", retryable=False)
-            if state == "half-open":
+            if current == "half-open":
                 self.trial_running = True
         try:
             result = work()
@@ -72,5 +76,7 @@ class CircuitBreaker:
                 self.trial_running = False
             raise
         with self._lock:
-            self.failures, self.opened_at, self.trial_running = 0, None, False
+            self.failures = 0
+            self.opened_at = None
+            self.trial_running = False
         return result
