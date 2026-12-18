@@ -12,6 +12,9 @@ CASES = [
     ("asha", "How fast must I acknowledge a severity 1 alert?", "oncall-policy"),
     ("farid", "Who approves large vendor payments?", "vendor-payments"),
     ("sunita", "When are leaver accounts disabled?", "access-runbook"),
+    ("asha", "How many days per week can I work remotely?", "workplace-policy"),
+    ("asha", "What are the office hours on working days?", "workplace-policy"),
+    ("asha", "Within how many days must I submit expense claims?", "travel-policy"),
 ]
 
 
