@@ -1,4 +1,4 @@
-"""Answer a question from the documents this user may read, with citations."""
+"""Answer policy questions from user-readable documents with citations, cache, and budget."""
 
 import secrets
 import time
@@ -22,6 +22,7 @@ BLOCKED = "I can only answer questions about your organisation's documents."
 
 
 def system_prompt(canary: str) -> str:
+    """Build the grounded answering prompt with an internal canary marker."""
     return (
         "You answer staff questions about company policy.\n"
         "Rules:\n"
@@ -36,6 +37,7 @@ def system_prompt(canary: str) -> str:
 
 
 def build_user_message(question: str, hits: list[Hit]) -> str:
+    """Wrap retrieved source passages and the escaped question in XML-like data tags."""
     sources = "\n".join(
         f'<source id="{n}" title="{escape_data(h.chunk.doc_title)}">'
         f"{escape_data(h.chunk.text)}</source>"
@@ -47,14 +49,17 @@ def build_user_message(question: str, hits: list[Hit]) -> str:
 def _citations(hits: list[Hit], numbers: list[int]) -> tuple[Citation, ...]:
     return tuple(
         Citation(
-            n, hits[n - 1].chunk.doc_id, hits[n - 1].chunk.doc_title, hits[n - 1].chunk.section
+            n,
+            hits[n - 1].chunk.doc_id,
+            hits[n - 1].chunk.doc_title,
+            hits[n - 1].chunk.section,
         )
         for n in numbers
     )
 
 
 def _spent(answer: Answer, reply: Completion) -> Answer:
-    """Record what the model call cost, even if its answer was rejected."""
+    """Attach token usage and model name even when a model reply is rejected."""
     return replace(
         answer,
         model=reply.model,
@@ -64,6 +69,8 @@ def _spent(answer: Answer, reply: Completion) -> Answer:
 
 
 class RagService:
+    """Orchestrate input checks, access-filtered retrieval, caching, budget, and logging."""
+
     def __init__(
         self,
         db: Database,
@@ -73,42 +80,46 @@ class RagService:
         settings: Settings,
         clock: Callable[[], float] = time.time,
     ):
-        self.db, self.embedder, self.model = db, embedder, model
-        self.cache, self.settings, self.clock = cache, settings, clock
+        self.db = db
+        self.embedder = embedder
+        self.model = model
+        self.cache = cache
+        self.settings = settings
+        self.clock = clock
         self.canary = "canary-" + secrets.token_hex(8)
 
     def find(self, user: User, question: str) -> list[Hit]:
-        """Search only what this user may read."""
+        """Search only chunks this user may read, excluding poisoned passages."""
         with self.db.session() as conn:
             chunks = repo.readable_chunks(conn, user, self.embedder.name)
-        # A safety net: never pass a poisoned passage to the model.
         chunks = [c for c in chunks if not looks_like_injection(c.text)]
         if not chunks:
             return []
         try:
             vector = self.embedder.embed([question], "query")[0]
         except ProviderError:
-            vector = []  # keyword search still works
+            vector = []
         return search(question, vector, chunks, self.embedder.min_similarity)
 
     def ask(self, user: User, question: str) -> Answer:
+        """Answer a policy question and record the interaction latency, tokens, and cost."""
         started = time.perf_counter()
-        question = check_question(question, self.settings.max_question_chars)
-        safe_question, _ = mask_pii(question)
+        cleaned = check_question(question, self.settings.max_question_chars)
+        safe_question, _ = mask_pii(cleaned)
         answer = self._answer(user, safe_question)
-        latency = (time.perf_counter() - started) * 1000
-        return self._record(user, safe_question, answer, latency)
+        latency_ms = (time.perf_counter() - started) * 1000
+        return self._record(user, safe_question, answer, latency_ms)
 
     def _answer(self, user: User, question: str) -> Answer:
         if looks_like_injection(question):
             return Answer("blocked", BLOCKED)
         hits = self.find(user, question)
         if not hits:
-            return Answer("not_found", NOT_FOUND)  # no model call, no cost
+            return Answer("not_found", NOT_FOUND)
         with self.db.session() as conn:
             version = repo.corpus_version(conn, user.tenant_id)
             used = tokens_this_month(conn, user.tenant_id, self.clock())
-        # The key includes access rights, so answers never cross departments.
+        # Include tenant, admin flag, and readable departments so cached answers never leak.
         key = cache_key(
             user.tenant_id,
             user.role == "admin",
@@ -139,13 +150,15 @@ class RagService:
         return _spent(self._degraded(hits, "The AI answer failed a safety check."), reply)
 
     def _degraded(self, hits: list[Hit], reason: str) -> Answer:
-        """Still useful without the model: show the passages themselves."""
+        """Fallback when the model is unavailable, over budget, or fails safety checks."""
         numbers = list(range(1, len(hits) + 1))
         passages = "\n".join(
             f"[{n}] {h.chunk.text[:240]}" for n, h in zip(numbers, hits, strict=True)
         )
         return Answer(
-            "degraded", f"{reason} Closest passages:\n{passages}", _citations(hits, numbers)
+            "degraded",
+            f"{reason} Closest passages:\n{passages}",
+            _citations(hits, numbers),
         )
 
     def _record(self, user: User, question: str, answer: Answer, latency: float) -> Answer:
